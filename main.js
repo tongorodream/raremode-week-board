@@ -113,6 +113,8 @@ class WeekBoardView extends ItemView {
     this.selectedDate = new Date();
     this.draggedPath = null;
     this.refreshTimer = null;
+    this.refreshPending = false;
+    this.renderVersion = 0;
     this.touchDrag = null;
     this.suppressClickUntil = 0;
   }
@@ -135,27 +137,41 @@ class WeekBoardView extends ItemView {
   }
 
   async onClose() {
+    this.renderVersion += 1;
     if (this.refreshTimer) window.clearTimeout(this.refreshTimer);
     this.cancelTouchDrag();
   }
 
   registerVaultEvents() {
-    const refresh = () => {
-      if (this.refreshTimer) window.clearTimeout(this.refreshTimer);
-      this.refreshTimer = window.setTimeout(() => this.render(), 250);
-    };
+    const refresh = () => this.scheduleRefresh();
+    this.registerDomEvent(this.contentEl, "focusout", () => {
+      if (this.refreshPending) refresh();
+    });
     this.registerEvent(this.app.vault.on("create", refresh));
     this.registerEvent(this.app.vault.on("modify", refresh));
     this.registerEvent(this.app.vault.on("delete", refresh));
     this.registerEvent(this.app.metadataCache.on("changed", refresh));
   }
 
-  async render() {
+  scheduleRefresh() {
+    this.refreshPending = true;
+    window.clearTimeout(this.refreshTimer);
+    this.refreshTimer = window.setTimeout(() => this.render({ background: true }), 250);
+  }
+
+  async render({ background = false } = {}) {
     const root = this.contentEl;
+    const isInteracting = () => root.querySelector(
+      ".rm-new-task:focus, .rm-task__editor:focus, .rm-task-actions__extra:hover, .rm-task-actions:has(:focus-visible)"
+    );
+    if (background && isInteracting()) return;
+    const version = ++this.renderVersion;
+    const [projects, tasks] = await Promise.all([this.readProjects(), this.readTasks()]);
+    if (version !== this.renderVersion || (background && isInteracting())) return;
+    this.refreshPending = false;
     root.empty();
     root.addClass("rm-week-board");
 
-    const projects = await this.readProjects();
     this.allProjects = projects;
     this.hiddenProjects = projects.filter((project) => project.hidden);
     const visibleProjects = projects.filter((project) => !project.hidden);
@@ -165,7 +181,6 @@ class WeekBoardView extends ItemView {
     );
     this.renderToolbar(root);
 
-    const tasks = await this.readTasks();
     this.currentTasks = tasks;
     const dates = Platform.isMobile
       ? [this.selectedDate]
@@ -295,7 +310,7 @@ class WeekBoardView extends ItemView {
     if (project === NO_PROJECT) dot.disabled = true;
     else dot.onclick = () => new ProjectColorModal(this.app, this, project).open();
     head.createSpan({ cls: "rm-project-title", text: project });
-    head.createSpan({ cls: "rm-project-count", text: String(tasks.length) });
+    const count = head.createSpan({ cls: "rm-project-count", text: String(tasks.length) });
 
     const list = group.createDiv({ cls: "rm-task-list" });
 
@@ -314,24 +329,36 @@ class WeekBoardView extends ItemView {
         autocomplete: "off",
       },
     });
-    let submitting = false;
     const submitTask = async (event) => {
       event.preventDefault();
       event.stopPropagation();
-      if (submitting) return;
       const title = input.value.trim();
       if (!title) return;
-      submitting = true;
       input.value = "";
-      input.blur();
-      await this.createTask(title, dateKey, project);
+      try {
+        const task = await this.createTask(title, dateKey, project);
+        // Vault refreshes wait while the field is focused. Show the new card immediately.
+        if (list.isConnected && !this.currentTasks.some((item) => item.path === task.path)) {
+          this.currentTasks.push(task);
+          const next = [...tasks].sort(taskSort).find((item) => taskSort(task, item) < 0);
+          const nextCard = next && Array.from(list.children).find((card) => card.dataset.path === next.path);
+          const card = this.renderTask(list, task);
+          if (nextCard) list.insertBefore(card, nextCard);
+          tasks.push(task);
+          count.textContent = String(tasks.length);
+        }
+      } catch (error) {
+        if (!input.value) input.value = title;
+        console.error("RareMode Week Board: could not create task", error);
+        new Notice("Не удалось добавить задачу");
+      }
     };
     input.addEventListener("keydown", (event) => {
       const isEnter = event.key === "Enter" || event.keyCode === 13 || event.which === 13;
-      if (isEnter) void submitTask(event);
+      if (isEnter && !event.isComposing && event.keyCode !== 229) void submitTask(event);
     });
     input.addEventListener("beforeinput", (event) => {
-      if (event.inputType === "insertLineBreak" || event.inputType === "insertParagraph") {
+      if (!event.isComposing && (event.inputType === "insertLineBreak" || event.inputType === "insertParagraph")) {
         void submitTask(event);
       }
     });
@@ -366,28 +393,139 @@ class WeekBoardView extends ItemView {
       await this.setTaskDone(task.path, checkbox.checked);
     };
 
-    const title = card.createDiv({ cls: "rm-task__title", text: task.title });
+    const title = card.createDiv({
+      cls: "rm-task__title",
+      text: task.title,
+      attr: { tabindex: "0", role: "button", "aria-label": `Изменить название: ${task.title}` },
+    });
     title.onclick = () => {
       if (Date.now() < this.suppressClickUntil) return;
-      this.openTask(task.path);
+      this.editTaskTitle(card, title, checkbox, task);
+    };
+    title.onkeydown = (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      title.click();
     };
 
-    const deleteButton = card.createEl("button", {
-      cls: "rm-task__delete",
-      attr: {
-        type: "button",
-        "aria-label": `Удалить задачу: ${task.title}`,
-        title: "Удалить задачу",
-      },
+    const actions = card.createDiv({ cls: "rm-task-actions" });
+    const addAction = (parent, icon, label, callback) => {
+      const button = parent.createEl("button", {
+        cls: "rm-task-action",
+        attr: { type: "button", "aria-label": label, title: label },
+      });
+      setIcon(button, icon);
+      button.onclick = callback;
+      return button;
+    };
+    const nextDate = addDays(fromDateKey(task.scheduled), 1);
+    let copying = false;
+    let held = false;
+    const copy = addAction(actions, "copy", `Копировать на ${formatShortDate(nextDate)}`, async (event) => {
+      if (copying || (held && event.detail !== 0)) return;
+      copying = true;
+      try {
+        await this.copyTask(task);
+      } catch (error) {
+        console.error("RareMode Week Board: could not copy task", error);
+        new Notice("Не удалось скопировать задачу");
+      } finally {
+        copying = false;
+      }
     });
-    setIcon(deleteButton, "x");
-    deleteButton.querySelector("svg")?.setAttribute("width", "12");
-    deleteButton.querySelector("svg")?.setAttribute("height", "12");
-    deleteButton.onclick = async (event) => {
+    copy.setAttribute("aria-description", "На сенсорном экране удерживайте для других действий");
+    const extra = actions.createDiv({ cls: "rm-task-actions__extra" });
+    extra.onpointerleave = () => {
+      if (this.refreshPending) this.scheduleRefresh();
+    };
+    addAction(extra, "pencil", "Открыть задачу", () => this.openTask(task.path));
+    addAction(extra, "x", "Удалить задачу", () => this.deleteTask(task));
+    actions.onkeydown = (event) => {
+      if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
-      await this.deleteTask(task);
+      copy.focus();
+      actions.addClass("is-dismissed");
     };
+    actions.onpointerleave = () => actions.removeClass("is-dismissed");
+    actions.onfocusout = (event) => {
+      if (!actions.contains(event.relatedTarget)) actions.removeClass("is-dismissed");
+    };
+
+    const showMenu = () => {
+      if (!copy.isConnected) return;
+      const menu = new Menu();
+      menu.addItem((item) => item.setTitle("Открыть задачу").setIcon("pencil").onClick(() => this.openTask(task.path)));
+      menu.addItem((item) => item.setTitle("Удалить задачу").setIcon("x").onClick(() => this.deleteTask(task)));
+      const rect = copy.getBoundingClientRect();
+      menu.showAtPosition({ x: rect.left, y: rect.bottom });
+    };
+    let holdTimer;
+    copy.onpointerdown = (event) => {
+      held = false;
+      if (event.pointerType === "mouse" || event.button !== 0) return;
+      holdTimer = window.setTimeout(() => {
+        held = true;
+        showMenu();
+      }, 500);
+    };
+    copy.onpointerup = copy.onpointercancel = copy.onpointerleave = () => window.clearTimeout(holdTimer);
+    copy.oncontextmenu = (event) => {
+      event.preventDefault();
+      window.clearTimeout(holdTimer);
+      if (!held) showMenu();
+      if (event.pointerType && event.pointerType !== "mouse") held = true;
+    };
+    return card;
+  }
+
+  editTaskTitle(card, title, checkbox, task) {
+    const editor = card.createEl("input", {
+      cls: "rm-task__editor",
+      attr: { type: "text", "aria-label": "Название задачи", enterkeyhint: "done" },
+    });
+    editor.value = task.title;
+    title.after(editor);
+    title.hidden = true;
+    card.draggable = false;
+    editor.focus({ preventScroll: true });
+    editor.select();
+
+    let finished = false;
+    const finish = async (save, returnFocus) => {
+      if (finished) return;
+      finished = true;
+      const name = editor.value.trim();
+      title.hidden = false;
+      editor.remove();
+      card.draggable = true;
+      if (returnFocus) title.focus({ preventScroll: true });
+      if (this.refreshPending) this.scheduleRefresh();
+      if (!save || !name || name === task.title) return;
+      try {
+        const updated = await this.updateTaskFrontmatter(task.path, (fm) => {
+          fm.title = name;
+          fm.dateModified = new Date().toISOString();
+          return fm;
+        });
+        if (!updated) throw new Error("Task file was not found");
+        task.title = name;
+        title.textContent = name;
+        title.setAttribute("aria-label", `Изменить название: ${name}`);
+        checkbox.setAttribute("aria-label", `Выполнить: ${name}`);
+      } catch (error) {
+        console.error("RareMode Week Board: could not rename task", error);
+        new Notice("Не удалось изменить название задачи");
+      }
+    };
+    editor.onkeydown = (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key !== "Enter" && event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      void finish(event.key === "Enter", true);
+    };
+    editor.onblur = () => void finish(true, false);
   }
 
   registerTouchDrag(card, task) {
@@ -880,7 +1018,7 @@ class WeekBoardView extends ItemView {
 
   async createTask(title, scheduled, project) {
     await ensureFolder(this.app, TASKS_FOLDER);
-    const filename = await this.nextTaskPath(title);
+    const filename = await nextTaskPath(this.app, title);
     const now = new Date().toISOString();
     const fm = {
       title,
@@ -896,44 +1034,33 @@ class WeekBoardView extends ItemView {
       fm.projects = [`[[${PROJECTS_FOLDER}/${project}|${project}]]`];
     }
     const content = `---\n${stringifyYaml(fm)}---\n\n`;
-    await this.createUniqueFile(filename, content);
+    const file = await createUniqueTaskNoteFile(this.app, filename, content);
     new Notice(`Задача добавлена: ${title}`);
+    return { path: file.path, title, scheduled, project, status: "open", done: false, order: fm.taskOrder };
   }
 
-  async nextTaskPath(title) {
-    const base = sanitizeFilename(title) || "Новая задача";
-    const suffix = uniqueTaskSuffix();
-    let path = normalizePath(`${TASKS_FOLDER}/${base}-${suffix}.md`);
-    let index = 2;
-    while (this.app.vault.getAbstractFileByPath(path) || await this.app.vault.adapter.exists(path)) {
-      path = normalizePath(`${TASKS_FOLDER}/${base}-${suffix}-${index}.md`);
-      index += 1;
+  async copyTask(task) {
+    const file = this.app.vault.getAbstractFileByPath(task.path);
+    if (!(file instanceof TFile)) throw new Error("Task file was not found");
+    const { frontmatter: source, body } = splitFrontmatter(await this.app.vault.read(file));
+    const scheduled = addDays(fromDateKey(normalizeDate(source.scheduled) || task.scheduled), 1);
+    const now = new Date().toISOString();
+    const fm = {
+      title: cleanTitle(source.title || file.basename),
+      status: "open",
+      priority: source.priority ?? "none",
+      scheduled: toDateKey(scheduled),
+      dateCreated: now,
+      dateModified: now,
+      taskOrder: Date.now(),
+      tags: source.tags ?? ["task"],
+    };
+    for (const key of ["projects", "subprojects", "contexts", "timeEstimate"]) {
+      if (source[key] != null) fm[key] = source[key];
     }
-    return path;
-  }
-
-  async createUniqueFile(path, content) {
-    let currentPath = path;
-    try {
-      await this.app.vault.create(currentPath, content);
-    } catch (error) {
-      if (!isAlreadyExistsError(error)) {
-        throw error;
-      }
-      for (let attempt = 0; attempt < 20; attempt += 1) {
-        currentPath = normalizePath(`${TASKS_FOLDER}/task-${uniqueTaskSuffix()}-${attempt + 1}.md`);
-        if (this.app.vault.getAbstractFileByPath(currentPath) || await this.app.vault.adapter.exists(currentPath)) {
-          continue;
-        }
-        try {
-          await this.app.vault.create(currentPath, content);
-          return;
-        } catch (retryError) {
-          if (!isAlreadyExistsError(retryError)) throw retryError;
-        }
-      }
-      throw error;
-    }
+    const filename = await nextTaskPath(this.app, fm.title);
+    await createUniqueTaskNoteFile(this.app, filename, `---\n${stringifyYaml(fm)}---\n${body}`);
+    new Notice(`Копия на ${formatShortDate(scheduled)}: ${fm.title}`);
   }
 
   async setTaskDone(path, done) {
@@ -1005,6 +1132,7 @@ class WeekBoardView extends ItemView {
       const fm = updater(parsed.frontmatter);
       return `---\n${stringifyYaml(fm)}---\n${parsed.body}`;
     });
+    return true;
   }
 
   async openTask(path) {
@@ -1297,7 +1425,7 @@ async function nextTaskPath(app, title) {
 async function createUniqueTaskNoteFile(app, path, content) {
   let currentPath = path;
   try {
-    await app.vault.create(currentPath, content);
+    return await app.vault.create(currentPath, content);
   } catch (error) {
     if (!isAlreadyExistsError(error)) {
       throw error;
@@ -1308,8 +1436,7 @@ async function createUniqueTaskNoteFile(app, path, content) {
         continue;
       }
       try {
-        await app.vault.create(currentPath, content);
-        return;
+        return await app.vault.create(currentPath, content);
       } catch (retryError) {
         if (!isAlreadyExistsError(retryError)) throw retryError;
       }
