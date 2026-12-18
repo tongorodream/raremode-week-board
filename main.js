@@ -115,6 +115,7 @@ class WeekBoardView extends ItemView {
     this.refreshTimer = null;
     this.refreshPending = false;
     this.renderVersion = 0;
+    this.expandedSubtasks = new Set();
     this.touchDrag = null;
     this.suppressClickUntil = 0;
   }
@@ -138,6 +139,7 @@ class WeekBoardView extends ItemView {
 
   async onClose() {
     this.renderVersion += 1;
+    this.expandedSubtasks.clear();
     if (this.refreshTimer) window.clearTimeout(this.refreshTimer);
     this.cancelTouchDrag();
   }
@@ -166,7 +168,7 @@ class WeekBoardView extends ItemView {
     );
     if (background && isInteracting()) return;
     const version = ++this.renderVersion;
-    const [projects, tasks] = await Promise.all([this.readProjects(), this.readTasks()]);
+    const [projects, notes] = await Promise.all([this.readProjects(), this.readTasks()]);
     if (version !== this.renderVersion || (background && isInteracting())) return;
     this.refreshPending = false;
     root.empty();
@@ -181,7 +183,14 @@ class WeekBoardView extends ItemView {
     );
     this.renderToolbar(root);
 
+    const tasks = notes.filter((task) => !task.parentPath);
     this.currentTasks = tasks;
+    this.subtasksByParent = new Map();
+    for (const note of notes) {
+      if (!note.parentPath) continue;
+      if (!this.subtasksByParent.has(note.parentPath)) this.subtasksByParent.set(note.parentPath, []);
+      this.subtasksByParent.get(note.parentPath).push(note);
+    }
     const dates = Platform.isMobile
       ? [this.selectedDate]
       : Array.from({ length: 7 }, (_, index) => addDays(this.weekStart, index));
@@ -257,7 +266,10 @@ class WeekBoardView extends ItemView {
       attr: { "aria-label": "Обновить", title: "Обновить" },
     });
     setIcon(reload, "refresh-cw");
-    reload.onclick = () => this.render();
+    reload.onclick = () => {
+      this.expandedSubtasks.clear();
+      return this.render();
+    };
   }
 
   renderDay(board, date, dayTasks) {
@@ -315,16 +327,32 @@ class WeekBoardView extends ItemView {
     const list = group.createDiv({ cls: "rm-task-list" });
 
     for (const task of [...tasks].sort(taskSort)) {
-      this.renderTask(list, task);
+      this.renderTaskEntry(list, task);
     }
 
-    const form = group.createEl("form", { cls: "rm-new-task-form" });
+    this.renderTaskInput(group, "Добавить задачу", `Добавить задачу: ${project}, ${dateKey}`, async (title) => {
+      const task = await this.createTask(title, dateKey, project);
+      // Vault refreshes wait while the field is focused. Show the new card immediately.
+      if (list.isConnected && !this.currentTasks.some((item) => item.path === task.path)) {
+        this.currentTasks.push(task);
+        const next = [...tasks].sort(taskSort).find((item) => taskSort(task, item) < 0);
+        const nextCard = next && Array.from(list.children).find((card) => card.dataset.path === next.path);
+        const entry = this.renderTaskEntry(list, task);
+        if (nextCard) list.insertBefore(entry, nextCard);
+        tasks.push(task);
+        count.textContent = String(tasks.length);
+      }
+    });
+  }
+
+  renderTaskInput(container, placeholder, label, onSubmit) {
+    const form = container.createEl("form", { cls: "rm-new-task-form" });
     const input = form.createEl("input", {
       cls: "rm-new-task",
       attr: {
         type: "text",
-        placeholder: "Добавить задачу",
-        "aria-label": `Добавить задачу: ${project}, ${dateKey}`,
+        placeholder,
+        "aria-label": label,
         enterkeyhint: "done",
         autocomplete: "off",
       },
@@ -336,21 +364,11 @@ class WeekBoardView extends ItemView {
       if (!title) return;
       input.value = "";
       try {
-        const task = await this.createTask(title, dateKey, project);
-        // Vault refreshes wait while the field is focused. Show the new card immediately.
-        if (list.isConnected && !this.currentTasks.some((item) => item.path === task.path)) {
-          this.currentTasks.push(task);
-          const next = [...tasks].sort(taskSort).find((item) => taskSort(task, item) < 0);
-          const nextCard = next && Array.from(list.children).find((card) => card.dataset.path === next.path);
-          const card = this.renderTask(list, task);
-          if (nextCard) list.insertBefore(card, nextCard);
-          tasks.push(task);
-          count.textContent = String(tasks.length);
-        }
+        await onSubmit(title);
       } catch (error) {
         if (!input.value) input.value = title;
         console.error("RareMode Week Board: could not create task", error);
-        new Notice("Не удалось добавить задачу");
+        new Notice(`Не удалось выполнить действие «${placeholder}»`);
       }
     };
     input.addEventListener("keydown", (event) => {
@@ -365,10 +383,78 @@ class WeekBoardView extends ItemView {
     form.addEventListener("submit", (event) => {
       void submitTask(event);
     });
+    return input;
+  }
+
+  renderTaskEntry(list, task) {
+    const entry = list.createDiv({ cls: "rm-task-entry" });
+    entry.dataset.path = task.path;
+    const card = this.renderTask(entry, task);
+    const panel = entry.createDiv({ cls: "rm-subtasks" });
+    panel.id = `rm-subtasks-${uniqueTaskSuffix()}`;
+    const children = this.subtasksByParent.get(task.path) || [];
+    const childList = panel.createDiv({ cls: "rm-task-list" });
+    for (const child of [...children].sort(taskSort)) this.renderTask(childList, child);
+
+    const controls = card.querySelector(".rm-task-controls");
+    const toggle = this.addTaskAction(controls, "chevron-down", "Подзадачи", () => {
+      setExpanded(panel.hidden);
+      if (panel.hidden) input.hidden = true;
+    });
+    toggle.setAttribute("aria-controls", panel.id);
+    const plus = this.addTaskAction(controls, "plus", "Добавить подзадачу", () => {
+      setExpanded(true);
+      input.hidden = false;
+      input.focus();
+    });
+    controls.prepend(toggle, plus);
+    const input = this.renderTaskInput(panel, "Добавить подзадачу", `Добавить подзадачу: ${task.title}`, async (title) => {
+      const child = await this.createTask(title, null, null, task.path);
+      if (!entry.isConnected) return;
+      children.push(child);
+      this.subtasksByParent.set(task.path, children);
+      this.renderTask(childList, child);
+      updateToggle();
+    });
+    input.hidden = true;
+    input.onkeydown = (event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      input.hidden = true;
+      if (!children.length) setExpanded(false);
+      plus.focus();
+    };
+    const updateToggle = () => {
+      toggle.hidden = !children.length;
+      const label = `${panel.hidden ? "Раскрыть" : "Свернуть"} подзадачи (${children.length})`;
+      toggle.title = label;
+      toggle.setAttribute("aria-label", label);
+      toggle.setAttribute("aria-expanded", String(!panel.hidden));
+    };
+    const setExpanded = (expanded) => {
+      panel.hidden = !expanded;
+      if (expanded) this.expandedSubtasks.add(task.path);
+      else this.expandedSubtasks.delete(task.path);
+      updateToggle();
+    };
+    setExpanded(children.length > 0 && this.expandedSubtasks.has(task.path));
+    return entry;
+  }
+
+  addTaskAction(parent, icon, label, callback) {
+    const button = parent.createEl("button", {
+      cls: "rm-task-action",
+      attr: { type: "button", "aria-label": label, title: label },
+    });
+    setIcon(button, icon);
+    button.onclick = callback;
+    return button;
   }
 
   renderTask(list, task) {
-    const card = list.createDiv({ cls: "rm-task", attr: { draggable: "true" } });
+    const isSubtask = !!task.parentPath;
+    const card = list.createDiv({ cls: "rm-task", attr: { draggable: String(!isSubtask) } });
     card.dataset.path = task.path;
     card.toggleClass("is-done", task.done);
     card.ondragstart = () => {
@@ -382,7 +468,7 @@ class WeekBoardView extends ItemView {
       card.removeClass("is-dragging");
       this.clearTaskDropPreview();
     };
-    if (Platform.isMobile) this.registerTouchDrag(card, task);
+    if (Platform.isMobile && !isSubtask) this.registerTouchDrag(card, task);
 
     const checkbox = card.createEl("input", {
       cls: "rm-task__check",
@@ -408,20 +494,18 @@ class WeekBoardView extends ItemView {
       title.click();
     };
 
-    const actions = card.createDiv({ cls: "rm-task-actions" });
-    const addAction = (parent, icon, label, callback) => {
-      const button = parent.createEl("button", {
-        cls: "rm-task-action",
-        attr: { type: "button", "aria-label": label, title: label },
-      });
-      setIcon(button, icon);
-      button.onclick = callback;
-      return button;
-    };
+    const controls = card.createDiv({ cls: "rm-task-controls" });
+    if (isSubtask) {
+      this.addTaskAction(controls, "pencil", "Открыть подзадачу", () => this.openTask(task.path));
+      const remove = this.addTaskAction(controls, "x", "Удалить подзадачу", () => this.deleteTask(task));
+      remove.addClass("rm-subtask-remove");
+      return card;
+    }
+    const actions = controls.createDiv({ cls: "rm-task-actions" });
     const nextDate = addDays(fromDateKey(task.scheduled), 1);
     let copying = false;
     let held = false;
-    const copy = addAction(actions, "copy", `Копировать на ${formatShortDate(nextDate)}`, async (event) => {
+    const copy = this.addTaskAction(actions, "copy", `Копировать на ${formatShortDate(nextDate)}`, async (event) => {
       if (copying || (held && event.detail !== 0)) return;
       copying = true;
       try {
@@ -438,8 +522,8 @@ class WeekBoardView extends ItemView {
     extra.onpointerleave = () => {
       if (this.refreshPending) this.scheduleRefresh();
     };
-    addAction(extra, "pencil", "Открыть задачу", () => this.openTask(task.path));
-    addAction(extra, "x", "Удалить задачу", () => this.deleteTask(task));
+    this.addTaskAction(extra, "pencil", "Открыть задачу", () => this.openTask(task.path));
+    this.addTaskAction(extra, "x", "Удалить задачу", () => this.deleteTask(task));
     actions.onkeydown = (event) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
@@ -498,7 +582,7 @@ class WeekBoardView extends ItemView {
       const name = editor.value.trim();
       title.hidden = false;
       editor.remove();
-      card.draggable = true;
+      card.draggable = !task.parentPath;
       if (returnFocus) title.focus({ preventScroll: true });
       if (this.refreshPending) this.scheduleRefresh();
       if (!save || !name || name === task.title) return;
@@ -782,12 +866,18 @@ class WeekBoardView extends ItemView {
       if (!isTaskFrontmatter(fm)) continue;
 
       const scheduled = normalizeDate(fm.scheduled);
-      if (!scheduled) continue;
+      const parentLink = typeof fm.parentTask === "string" ? fm.parentTask : "";
+      const linkPath = /^\[\[([^\]|]+)(?:\|[^\]]+)?\]\]$/.exec(parentLink)?.[1];
+      const parentPath = linkPath
+        ? this.app.metadataCache.getFirstLinkpathDest(linkPath, file.path)?.path || `${linkPath.replace(/\.md$/i, "")}.md`
+        : null;
+      if (!scheduled && !parentPath) continue;
 
       tasks.push({
         path: file.path,
         title: cleanTitle(fm.title || file.basename),
         scheduled,
+        parentPath,
         project: normalizeProject(fm.projects),
         status: String(fm.status || "open"),
         done: String(fm.status || "open") === "done",
@@ -964,9 +1054,9 @@ class WeekBoardView extends ItemView {
   }
 
   getTaskDropTarget(event, list) {
-    const cards = [...list.querySelectorAll(".rm-task:not(.is-dragging)")];
-    const targetCard = event.target?.closest?.(".rm-task:not(.is-dragging)");
-    if (targetCard && list.contains(targetCard)) {
+    const cards = [...list.querySelectorAll(":scope > .rm-task-entry:not(:has(> .is-dragging))")];
+    const targetCard = event.target?.closest?.(".rm-task-entry");
+    if (cards.includes(targetCard)) {
       const rect = targetCard.getBoundingClientRect();
       return {
         targetCard,
@@ -1016,27 +1106,34 @@ class WeekBoardView extends ItemView {
     await this.render();
   }
 
-  async createTask(title, scheduled, project) {
+  async createTask(title, scheduled, project, parentPath = null) {
     await ensureFolder(this.app, TASKS_FOLDER);
+    if (parentPath && !(this.app.vault.getAbstractFileByPath(parentPath) instanceof TFile)) {
+      throw new Error("Parent task file was not found");
+    }
     const filename = await nextTaskPath(this.app, title);
     const now = new Date().toISOString();
     const fm = {
       title,
       status: "open",
       priority: "none",
-      scheduled,
       dateCreated: now,
       dateModified: now,
       taskOrder: Date.now(),
       tags: ["task"],
     };
-    if (project !== NO_PROJECT) {
+    if (parentPath) {
+      fm.parentTask = `[[${parentPath.replace(/\.md$/i, "")}]]`;
+    } else {
+      fm.scheduled = scheduled;
+    }
+    if (project && project !== NO_PROJECT) {
       fm.projects = [`[[${PROJECTS_FOLDER}/${project}|${project}]]`];
     }
     const content = `---\n${stringifyYaml(fm)}---\n\n`;
     const file = await createUniqueTaskNoteFile(this.app, filename, content);
-    new Notice(`Задача добавлена: ${title}`);
-    return { path: file.path, title, scheduled, project, status: "open", done: false, order: fm.taskOrder };
+    new Notice(`${parentPath ? "Подзадача" : "Задача"} добавлена: ${title}`);
+    return { path: file.path, title, scheduled, project, parentPath, status: "open", done: false, order: fm.taskOrder };
   }
 
   async copyTask(task) {
@@ -1094,6 +1191,10 @@ class WeekBoardView extends ItemView {
   }
 
   async deleteTask(task) {
+    if (this.subtasksByParent.get(task.path)?.length) {
+      new Notice("Сначала удалите подзадачи этой задачи");
+      return;
+    }
     const file = this.app.vault.getAbstractFileByPath(task.path);
     if (!(file instanceof TFile)) {
       new Notice("Task file was not found");
